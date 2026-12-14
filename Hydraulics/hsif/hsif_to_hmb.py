@@ -106,114 +106,168 @@ def num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
-def display(key, rec):
-    """Value of an HSIF property record in the fixed display unit (None if not reported)."""
-    if not isinstance(rec, dict) or key not in U:
+AFFINE = {"temperature", "pressure", "pseudo_critical_temperature", "pseudo_critical_pressure", "normal_boiling_point"}
+# SI value of simulator labels that carry no si_value in some records
+RAW_SI = {("heat_flow", "M*WATT"): 1e6, ("heat_flow", "KW"): 1e3, ("heat_flow", "kW"): 1e3}
+
+
+class Units:
+    """The simulator's own unit of each property, learned from the records the simulator actually reported
+    (records the extractor derived in SI are converted INTO that unit, never the other way round)."""
+
+    def __init__(self):
+        self.count = {}      # (scope, key) -> {unit: n}
+        self.ratio = {}      # (key, unit) -> value / si_value  (linear properties)
+
+    def learn(self, scope, key, rec):
+        if not isinstance(rec, dict) or num(rec.get("value")) is None or not rec.get("unit"):
+            return
+        if rec.get("derived") or rec.get("source_property") == "derived":
+            return
+        u = rec["unit"]
+        self.count.setdefault((scope, key), {}).setdefault(u, 0)
+        self.count[(scope, key)][u] += 1
+        si = num(rec.get("si_value"))
+        if key not in AFFINE and si:
+            self.ratio.setdefault((key, u), rec["value"] / si)
+        elif key not in AFFINE and (key, u) in RAW_SI:
+            self.ratio.setdefault((key, u), 1.0 / RAW_SI[(key, u)])
+
+    def sim_unit(self, scope, key):
+        c = self.count.get((scope, key)) or self.count.get(("T", key))
+        if not c:
+            for (sc, k), cc in self.count.items():
+                if k == key:
+                    c = cc
+                    break
+        return max(c, key=c.get) if c else None
+
+    def to_sim(self, scope, key, si):
+        """(value, unit label) of an SI value in the simulator's unit for this row."""
+        u = self.sim_unit(scope, key)
+        if u and (key, u) in self.ratio:
+            return si * self.ratio[(key, u)], u
+        if key in U:
+            return U[key][1](si) if False else _from_si(key, si), U[key][0]
+        return si, ""
+
+
+# default (HYSYS-report) unit and its factor from SI, used only when the simulation reports no value for a row
+def _from_si(key, si):
+    return U[key][1](si)
+
+
+def read_record(key, rec):
+    """(value, unit, si) exactly as the simulator reported it; None where it did not report a value."""
+    if not isinstance(rec, dict):
         return None
-    label, fn = U[key]
     v, unit, si = num(rec.get("value")), rec.get("unit"), num(rec.get("si_value"))
-    if rec.get("status") in ("unavailable", "error", "not_available", "not_applicable", "unknown") and v is None and si is None:
+    if v is None:
         return None
-    if v is not None and unit == label:
-        return v
-    if si is not None:
-        return fn(si)
-    if v is not None and (key, unit) in RAW_FALLBACK:
-        return v * RAW_FALLBACK[(key, unit)]
-    return None
+    if si is None and (key, unit) in RAW_SI:
+        si = v * RAW_SI[(key, unit)]
+    return v, unit, si, bool(rec.get("derived") or rec.get("source_property") == "derived")
 
 
-# ── derivations (all in display units) ───────────────────────────────────────
-def derive(D, std_factor, comp_mw):
-    """Fill missing values from reported ones.  D = {'T': {...}, 'ph': {ph: {...}}, 'present': {...}}.  Returns {(scope,key): rule}"""
+# ── derivations (all in SI; written back in the simulator's unit) ─────────────
+def derive(D, std_factor, units, std_vm):
+    """Fill missing values from reported ones.  D['SI'][scope][key] is SI; results go to D['V'] / D['Un'] in the simulator unit."""
     log = {}
+    SI, V, UN = D["SI"], D["V"], D["Un"]
 
-    def put(scope, d, key, val, rule):
-        if num(val) is not None and d.get(key) is None:
-            d[key] = val
-            log[(scope, key)] = rule
+    def has(scope, key):
+        return key in V[scope] and V[scope][key] is not None
 
-    def basics(scope, d):
-        mw = d.get("molecular_weight")
-        mf, nf = d.get("mass_flow"), d.get("molar_flow")
+    def put(scope, key, si, rule, raw=None, unit=None):
+        if num(si) is None or has(scope, key):
+            return
+        if raw is not None:                      # same-key copy: keep the simulator's value and unit untouched
+            V[scope][key], UN[scope][key] = raw, unit
+        else:
+            V[scope][key], UN[scope][key] = units.to_sim(scope, key, si)
+        SI[scope][key] = si
+        log[(scope, key)] = rule
+
+    def g(scope, key):
+        return SI[scope].get(key)
+
+    def basics(scope):
+        mw, mf, nf = g(scope, "molecular_weight"), g(scope, "mass_flow"), g(scope, "molar_flow")
         if mw is None and mf and nf:
-            put(scope, d, "molecular_weight", mf / nf, "mass flow / molar flow")
-        mw = d.get("molecular_weight")
+            put(scope, "molecular_weight", mf / nf * 1000.0, "mass flow / molar flow")
+        mw = g(scope, "molecular_weight")
         if mw:
+            m = mw / 1000.0                       # kg/mol
             if nf is not None:
-                put(scope, d, "mass_flow", nf * mw, "molar flow x MW")
+                put(scope, "mass_flow", nf * m, "molar flow x MW")
             if mf is not None:
-                put(scope, d, "molar_flow", mf / mw, "mass flow / MW")
-            if d.get("molar_density") is not None:
-                put(scope, d, "mass_density", d["molar_density"] * mw, "molar density x MW")
-            if d.get("mass_density") is not None:
-                put(scope, d, "molar_density", d["mass_density"] / mw, "density / MW")
+                put(scope, "molar_flow", mf / m, "mass flow / MW")
+            if g(scope, "molar_density") is not None:
+                put(scope, "mass_density", g(scope, "molar_density") * m, "molar density x MW")
+            if g(scope, "mass_density") is not None:
+                put(scope, "molar_density", g(scope, "mass_density") / m, "density / MW")
             for a, b in (("mass_enthalpy", "molar_enthalpy"), ("mass_heat_capacity", "molar_heat_capacity"),
                          ("mass_entropy", "molar_entropy"), ("mass_heat_of_vap", "molar_heat_of_vap")):
-                if d.get(b) is not None:
-                    put(scope, d, a, d[b] / mw, f"{b} / MW")
-                if d.get(a) is not None:
-                    put(scope, d, b, d[a] * mw, f"{a} x MW")
-        rho = d.get("mass_density")
+                if g(scope, b) is not None:
+                    put(scope, a, g(scope, b) / m, f"{b} / MW")
+                if g(scope, a) is not None:
+                    put(scope, b, g(scope, a) * m, f"{a} x MW")
+        rho = g(scope, "mass_density")
         if rho:
-            if d.get("mass_flow") is not None:
-                put(scope, d, "actual_volume_flow", d["mass_flow"] / rho, "mass flow / density")
-            if d.get("viscosity") is not None:
-                put(scope, d, "kinematic_viscosity", d["viscosity"] / (rho / 1000.0), "viscosity / density")
-            if d.get("kinematic_viscosity") is not None:
-                put(scope, d, "viscosity", d["kinematic_viscosity"] * rho / 1000.0, "kinematic viscosity x density")
-        elif d.get("actual_volume_flow") and d.get("mass_flow"):
-            put(scope, d, "mass_density", d["mass_flow"] / d["actual_volume_flow"], "mass flow / volume flow")
-        if d.get("molar_density"):
-            put(scope, d, "molar_volume", 1.0 / d["molar_density"], "1 / molar density")
-        if d.get("mass_flow") is not None and d.get("mass_enthalpy") is not None:
-            put(scope, d, "heat_flow", d["mass_flow"] * d["mass_enthalpy"], "mass flow x mass enthalpy")
-        if d.get("molar_heat_capacity") is not None:
-            put(scope, d, "cp_cp_r", d["molar_heat_capacity"] / R_GAS, "molar Cp / R")
-        T, P, rho, mw = d.get("temperature"), d.get("pressure"), d.get("mass_density"), d.get("molecular_weight")
-        if None not in (T, P, rho, mw) and rho > 0:
-            put(scope, d, "z_factor", P * mw / (rho * R_GAS * (T + 273.15)), "P·MW / (ρ·R·T)")
+            if g(scope, "mass_flow") is not None:
+                put(scope, "actual_volume_flow", g(scope, "mass_flow") / rho, "mass flow / density")
+            if g(scope, "viscosity") is not None:
+                put(scope, "kinematic_viscosity", g(scope, "viscosity") / rho, "viscosity / density")
+            if g(scope, "kinematic_viscosity") is not None:
+                put(scope, "viscosity", g(scope, "kinematic_viscosity") * rho, "kinematic viscosity x density")
+        elif g(scope, "actual_volume_flow") and g(scope, "mass_flow"):
+            put(scope, "mass_density", g(scope, "mass_flow") / g(scope, "actual_volume_flow"), "mass flow / volume flow")
+        if g(scope, "molar_density"):
+            put(scope, "molar_volume", 1.0 / g(scope, "molar_density"), "1 / molar density")
+        if g(scope, "mass_flow") is not None and g(scope, "mass_enthalpy") is not None:
+            put(scope, "heat_flow", g(scope, "mass_flow") * g(scope, "mass_enthalpy"), "mass flow x mass enthalpy")
+        if g(scope, "molar_heat_capacity") is not None:
+            put(scope, "cp_cp_r", g(scope, "molar_heat_capacity") / R_GAS, "molar Cp / R")
+        Tk, Pp, rho, mw = g(scope, "temperature"), g(scope, "pressure"), g(scope, "mass_density"), g(scope, "molecular_weight")
+        if None not in (Tk, Pp, rho, mw) and rho > 0:
+            put(scope, "z_factor", Pp * (mw / 1000.0) / (rho * R_GAS * Tk), "P·MW / (ρ·R·T)")
 
-    T, ph = D["T"], D["ph"]
+    ph = [p for p, _ in PHASES]
     for _ in range(2):
-        basics("T", T)
-        vf, lf, hf = T.get("vapour_fraction"), T.get("light_liquid_fraction"), T.get("heavy_liquid_fraction")
-        fr = {"vapour": vf, "light_liquid": lf, "heavy_liquid": hf}
-        for p, d in ph.items():
-            f = fr.get(p)
+        basics("T")
+        fr = {"vapour": "vapour_fraction", "light_liquid": "light_liquid_fraction", "heavy_liquid": "heavy_liquid_fraction"}
+        for p in ph:
+            f = g("T", fr[p])
             if f is not None:
-                put(p, d, "molar_feed_fraction", f, "stream phase fraction")
+                put(p, "molar_feed_fraction", f, "stream phase fraction", raw=V["T"].get(fr[p]), unit=UN["T"].get(fr[p]))
             for k in ("temperature", "pressure"):
-                if T.get(k) is not None:
-                    put(p, d, k, T[k], "stream value")
-            if f is not None and T.get("molar_flow") is not None:
-                put(p, d, "molar_flow", f * T["molar_flow"], "phase fraction x stream molar flow")
-            if d.get("molecular_weight") is None and d.get("comp_mw"):
-                put(p, d, "molecular_weight", d["comp_mw"], "sum(x·MW) of the phase composition")
-            basics(p, d)
-            if d.get("mass_flow") is not None and T.get("mass_flow"):
-                put(p, d, "mass_feed_fraction", d["mass_flow"] / T["mass_flow"], "phase mass flow / stream mass flow")
-        # single-phase stream: total and phase share every intensive property
-        present = [p for p, d in ph.items() if D["present"].get(p)]
+                if V["T"].get(k) is not None:
+                    put(p, k, g("T", k), "stream value", raw=V["T"][k], unit=UN["T"].get(k))
+            if f is not None and g("T", "molar_flow") is not None:
+                put(p, "molar_flow", f * g("T", "molar_flow"), "phase fraction x stream molar flow")
+            if g(p, "molecular_weight") is None and D["comp_mw"].get(p):
+                put(p, "molecular_weight", D["comp_mw"][p], "sum(x·MW) of the phase composition")
+            basics(p)
+            if g(p, "mass_flow") is not None and g("T", "mass_flow"):
+                put(p, "mass_feed_fraction", g(p, "mass_flow") / g("T", "mass_flow"), "phase mass flow / stream mass flow")
+        present = [p for p in ph if D["present"].get(p)]
         if len(present) == 1:
-            d = ph[present[0]]
+            p = present[0]
             for k in ("molecular_weight", "mass_density", "molar_density", "viscosity", "kinematic_viscosity",
                       "thermal_conductivity", "surface_tension", "z_factor", "cp_cv", "cp_cp_r", "mass_heat_capacity",
                       "molar_heat_capacity", "mass_enthalpy", "molar_enthalpy", "mass_entropy", "molar_entropy",
                       "mass_flow", "molar_flow", "actual_volume_flow", "heat_flow", "pseudo_critical_temperature",
                       "pseudo_critical_pressure", "pseudo_critical_volume", "watson_k", "acentric_factor",
                       "std_liquid_mass_density"):
-                if T.get(k) is not None and d.get(k) is None:
-                    put(present[0], d, k, T[k], "single-phase stream: = stream value")
-                elif d.get(k) is not None and T.get(k) is None:
-                    put("T", T, k, d[k], f"single-phase stream: = {present[0]} value")
-            if T.get("molar_flow") is not None:
-                put(present[0], d, "molar_feed_fraction", 1.0, "single-phase stream")
-                put(present[0], d, "mass_feed_fraction", 1.0, "single-phase stream")
-    if T.get("molar_flow") is not None and std_factor:
-        put("T", T, "standard_gas_flow", T["molar_flow"] * std_factor, f"molar flow x {std_factor}")
-    if T.get("actual_volume_flow") is not None and T.get("vapour_fraction") is not None:
-        pass
+                if V["T"].get(k) is not None and V[p].get(k) is None:
+                    put(p, k, g("T", k), "single-phase stream: = stream value", raw=V["T"][k], unit=UN["T"].get(k))
+                elif V[p].get(k) is not None and V["T"].get(k) is None:
+                    put("T", k, g(p, k), f"single-phase stream: = {p} value", raw=V[p][k], unit=UN[p].get(k))
+            if g("T", "molar_flow") is not None:
+                put(p, "molar_feed_fraction", 1.0, "single-phase stream", raw=1.0, unit="dimensionless")
+                put(p, "mass_feed_fraction", 1.0, "single-phase stream", raw=1.0, unit="dimensionless")
+    if g("T", "molar_flow") is not None and std_vm:
+        put("T", "standard_gas_flow", g("T", "molar_flow") * std_vm, f"molar flow x {std_vm * 1000:g} Nm3/kmol")
     return log
 
 
@@ -227,8 +281,14 @@ def read_streams(data):
     if not isinstance(streams, list):
         raise ValueError("HSIF flowsheet.material_streams is not a list")
     sim = (data.get("case", {}).get("simulator") or "")
-    std_factor = 22.414 if "PRO/II" in sim.upper() else 23.645     # HYSYS standard = 15 °C
-    # component molecular weights wherever a stream reports mass and molar flow of the component
+    std_vm = 0.022414 if "PRO/II" in sim.upper() else 0.023645      # m3/mol at the simulator's standard conditions
+    units = Units()
+    for s in streams:
+        for k, rec in (s.get("properties") or {}).items():
+            units.learn("T", k, rec)
+        for p, _ in PHASES:
+            for k, rec in ((((s.get("phase_data") or {}).get("phases") or {}).get(p) or {}).get("properties") or {}).items():
+                units.learn(p, k, rec)
     mw = {}
     for s in streams:
         for c in s.get("components", []) or []:
@@ -237,21 +297,27 @@ def read_streams(data):
                 mw.setdefault(comp_name(c), m / n)
     out = []
     for s in streams:
-        D = {"T": {}, "ph": {p: {} for p, _ in PHASES}, "present": {}, "comp": {}, "phcomp": {p: {} for p, _ in PHASES}}
+        D = {"V": {p: {} for p in ["T"] + [q for q, _ in PHASES]}, "Un": {p: {} for p in ["T"] + [q for q, _ in PHASES]},
+             "SI": {p: {} for p in ["T"] + [q for q, _ in PHASES]}, "present": {}, "comp": {},
+             "phcomp": {p: {} for p, _ in PHASES}, "comp_mw": {}}
         D["srckeys"] = list((s.get("properties") or {}).keys())
+
+        def store(scope, key, rec):
+            r = read_record(key, rec)
+            if r is None:
+                return
+            v, unit, si, derived = r
+            if derived and si is not None:                      # extractor-derived (SI): express in the simulator's own unit
+                v, unit = units.to_sim(scope, key, si) if units.sim_unit(scope, key) else (v, unit)
+            D["V"][scope][key], D["Un"][scope][key], D["SI"][scope][key] = v, unit, si
         for k, rec in (s.get("properties") or {}).items():
-            D["T"][k] = display(k, rec)
+            store("T", k, rec)
         pdata = s.get("phase_data") or {}
         fr = pdata.get("fractions") or {}
-        for key, f in (("vapour_fraction", fr.get("vapour")),):
-            if D["T"].get(key) is None and num(f) is not None:
-                D["T"][key] = f
-        for p, _ in PHASES:
-            fk = {"vapour": "vapour_fraction", "light_liquid": "light_liquid_fraction", "heavy_liquid": "heavy_liquid_fraction"}[p]
-            if D["T"].get(fk) is None and num(fr.get(p)) is not None:
-                D["T"][fk] = fr.get(p)
-        if D["T"].get("liquid_fraction") is None and num(fr.get("liquid")) is not None:
-            D["T"]["liquid_fraction"] = fr.get("liquid")
+        for key, f in (("vapour_fraction", fr.get("vapour")), ("liquid_fraction", fr.get("liquid")),
+                       ("light_liquid_fraction", fr.get("light_liquid")), ("heavy_liquid_fraction", fr.get("heavy_liquid"))):
+            if D["V"]["T"].get(key) is None and num(f) is not None:
+                D["V"]["T"][key], D["Un"]["T"][key], D["SI"]["T"][key] = f, "dimensionless", f
         for c in s.get("components", []) or []:
             D["comp"][comp_name(c)] = {k: num(c.get(k)) for k, _, _ in COMP_BLOCKS}
         for p, _ in PHASES:
@@ -261,32 +327,27 @@ def read_streams(data):
                 pres = fr.get(p) > 1e-9
             D["present"][p] = bool(pres)
             for k, rec in (pd.get("properties") or {}).items():
-                D["ph"][p][k] = display(k, rec)
+                store(p, k, rec)
             comp = pd.get("composition") or {}
-            names = comp.get("component_names") or []
-            for i, nm in enumerate(names):
-                row = {}
+            for i, nm in enumerate(comp.get("component_names") or []):
+                D["phcomp"][p][nm] = {}
                 for k, _, _ in COMP_BLOCKS:
                     arr = comp.get(k)
-                    row[k] = num(arr[i]) if isinstance(arr, list) and i < len(arr) else None
-                D["phcomp"][p][nm] = row
-            # phase molecular weight from composition when available
+                    D["phcomp"][p][nm][k] = num(arr[i]) if isinstance(arr, list) and i < len(arr) else None
             x = {nm: r["mole_fraction"] for nm, r in D["phcomp"][p].items() if r["mole_fraction"] is not None}
             if x and all(nm in mw for nm in x if x[nm]):
-                D["ph"][p]["comp_mw"] = sum(v * mw[nm] for nm, v in x.items())
-        tag = s.get("tag") or s.get("simulator_tagged_name") or "Stream"
-        # single-phase streams: a phase with no reported composition takes the stream composition
+                D["comp_mw"][p] = sum(v * mw[nm] for nm, v in x.items())
         pres = [p for p, v in D["present"].items() if v]
         if len(pres) == 1 and not D["phcomp"][pres[0]]:
             D["phcomp"][pres[0]] = {nm: dict(r) for nm, r in D["comp"].items()}
-        log = derive(D, std_factor, mw)
-        D["log"] = log
-        out.append((tag, D))
-    return out, std_factor
+        D["log"] = derive(D, None, units, std_vm)
+        out.append((s.get("tag") or s.get("simulator_tagged_name") or "Stream", D))
+    return out, units
 
 
 # ── workbook ─────────────────────────────────────────────────────────────────
-def build_workbook(rows_streams, case, hsif_version, source_name, destination, template_n=0):
+def build_workbook(rows_streams, case, hsif_version, source_name, destination, template_n=0, units=None):
+    units = units or Units()
     wb = Workbook()
     ws = wb.active
     ws.title = "Stream Report"
@@ -336,39 +397,58 @@ def build_workbook(rows_streams, case, hsif_version, source_name, destination, t
         c.alignment = Alignment(vertical="center")
         row += 1
 
+    mixed_rows = []
+
     def line(label, unit, getter, fmt="0.0000;[Red]-0.0000;0", key=None, scope=None):
         nonlocal row
         ws.cell(row, 1, label)
-        ws.cell(row, 2, unit)
         have = 0
+        cells = []
+        used = []
         for j in range(n):
-            v, dv = (getter(streams[j][1]) if j < len(streams) else ("", None))
-            if template_n:
-                v, dv = None, None
+            v, dv, un = (getter(streams[j][1]) if (j < len(streams) and not template_n) else (None, None, None))
+            cells.append((v, dv, un))
+            if v is not None and un and un not in used:
+                used.append(un)
+        # the Unit column carries the simulator's unit; if the simulation itself uses several, 'mixed' + unit shown on every cell
+        ws.cell(row, 2, used[0] if len(used) == 1 else ("mixed" if used else unit))
+        if len(used) > 1:
+            mixed_rows.append((label, ", ".join(used)))
+        for j, (v, dv, un) in enumerate(cells):
             ws.cell(row, 3 + j, v if v is not None else ("" if template_n else "n/c"))
             if isinstance(v, (int, float)):
-                ws.cell(row, 3 + j).number_format = fmt
+                f = fmt + (f' "{un}"' if len(used) > 1 and un else "")
+                ws.cell(row, 3 + j).number_format = f
                 have += 1
                 if dv:
                     ws.cell(row, 3 + j).fill = yel
                     derived_rows.append((streams[j][0], label, dv))
-        coverage.append((label, unit, have, len(streams)))
+        coverage.append((label, ws.cell(row, 2).value, have, len(streams)))
         row += 1
 
     def tget(key):
         def g(D):
-            v = D["T"].get(key)
-            return v, (D["log"].get(("T", key)) if v is not None else None)
+            v = D["V"]["T"].get(key)
+            return v, (D["log"].get(("T", key)) if v is not None else None), D["Un"]["T"].get(key)
         return g
 
     def pget(p, key):
         def g(D):
-            v = D["ph"][p].get(key)
-            return v, (D["log"].get((p, key)) if v is not None else None)
+            v = D["V"][p].get(key)
+            return v, (D["log"].get((p, key)) if v is not None else None), D["Un"][p].get(key)
         return g
 
-    def unit_of(key):
-        return U[key][0] if key in U else ""
+    def flow_unit(kind, scope="T"):
+        """(unit, factor) of component flow rows: the same unit the simulation uses for the stream flow (HSIF stores kmol/s, kg/s)."""
+        key = "molar_flow" if kind == "molar_flow" else "mass_flow"
+        u = units.sim_unit(scope, key) or units.sim_unit("T", key)
+        base = 1000.0 if key == "molar_flow" else 1.0          # kmol/s -> mol/s ; kg/s -> kg/s
+        if u and (key, u) in units.ratio:
+            return u, units.ratio[(key, u)] * base
+        return ("kmol/s" if key == "molar_flow" else "kg/s"), 1.0
+
+    def unit_of(key, scope="T"):
+        return units.sim_unit(scope, key) or (U[key][0] if key in U else "")
 
     all_keys = []                                   # keys in the order the simulator reported them (as the reference report)
     for _, D in streams:
@@ -452,8 +532,13 @@ def build_workbook(rows_streams, case, hsif_version, source_name, destination, t
         return f
 
     comp_rows("TOTAL COMPOSITION - MASS FRACTION", "kg/kg", tot_comp("mass_fraction"))
-    comp_rows("TOTAL COMPONENT MOLAR FLOW", "kmol/s", tot_comp("molar_flow"), "0.00000000")
-    comp_rows("TOTAL COMPONENT MASS FLOW", "kg/s", tot_comp("mass_flow"), "0.00000000")
+    for kind, title in (("molar_flow", "TOTAL COMPONENT MOLAR FLOW"), ("mass_flow", "TOTAL COMPONENT MASS FLOW")):
+        fu, ff = flow_unit(kind)
+
+        def mk(kind=kind, ff=ff):
+            base = tot_comp(kind)
+            return lambda D, nm: (lambda v: v * ff if isinstance(v, (int, float)) else v)(base(D, nm))
+        comp_rows(title, fu, mk(), "0.00000000")
     for p, lab in PHASES:
         section(f"{lab} PHASE - PRESENCE")
         ws.cell(row, 1, f"{lab.title()} phase present (1 = yes, 0 = no)")
@@ -464,7 +549,7 @@ def build_workbook(rows_streams, case, hsif_version, source_name, destination, t
         row += 1
         section(f"{lab} PHASE - PROPERTIES")
         for k in PHASE_KEYS:
-            line(f"{lab.title()}: {LABELS[k]}", unit_of(k), pget(p, k), key=k)
+            line(f"{lab.title()}: {LABELS[k]}", unit_of(k, p), pget(p, k), key=k)
         for kind, unit, nice in COMP_BLOCKS:
             def fetch(D, nm, kind=kind, p=p):
                 c = D["phcomp"][p].get(nm)
@@ -474,6 +559,9 @@ def build_workbook(rows_streams, case, hsif_version, source_name, destination, t
                     return "n/c"
                 v = c.get(kind)
                 return "n/c" if v is None else v
+            if kind.endswith("flow"):
+                unit, ff = flow_unit(kind, p)
+                fetch = (lambda f0, ff0: (lambda D, nm: (lambda v: v * ff0 if isinstance(v, (int, float)) else v)(f0(D, nm))))(fetch, ff)
             comp_rows(f"{lab} PHASE - COMPOSITION ({nice})", unit, fetch,
                       "0.000000" if kind.endswith("fraction") else "0.00000000")
     # ------------------------------------------------------------ styling
@@ -520,6 +608,15 @@ def build_workbook(rows_streams, case, hsif_version, source_name, destination, t
         for col in "CDE":
             wc.column_dimensions[col].width = 20
         wc.freeze_panes = "A2"
+        wu = wb.create_sheet("Units")
+        wu.append(["Row", "Units used by the simulation in this row (the value in each cell is shown in its own unit)"])
+        for r_ in mixed_rows:
+            wu.append(list(r_))
+        for c in wu[1]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor="4472C4")
+        wu.column_dimensions["A"].width = 46
+        wu.column_dimensions["B"].width = 80
         wd = wb.create_sheet("Derived")
         wd.append(["Stream", "Row", "Derived by"])
         for r_ in derived_rows:
@@ -607,8 +704,8 @@ def add_component_sheet(destination: Path, catalog):
 
 def convert(source: Path, destination: Path):
     data = json.loads(source.read_text(encoding="utf-8-sig"))
-    streams, std_factor = read_streams(data)
-    res = build_workbook(streams, data.get("case", {}), data.get("hsif_version", ""), source.name, destination)
+    streams, units = read_streams(data)
+    res = build_workbook(streams, data.get("case", {}), data.get("hsif_version", ""), source.name, destination, units=units)
     cat = data.get("flowsheet", {}).get("component_catalog")
     if isinstance(cat, list) and cat:
         add_component_sheet(destination, cat)
@@ -620,11 +717,15 @@ def main():
     ap.add_argument("input", nargs="?", type=Path, help="HSIF .json (omit with --template)")
     ap.add_argument("-o", "--output", type=Path)
     ap.add_argument("--template", type=int, metavar="N", help="write a blank manual-HMB template with N stream columns")
+    ap.add_argument("--units-from", type=Path, metavar="HSIF.json", help="template: take the Unit column from this simulation's HSIF (default: HYSYS-report units)")
     a = ap.parse_args()
     if a.template:
         out = a.output or Path("HMB_manual_template.xlsx")
+        units = None
+        if a.units_from:
+            _, units = read_streams(json.loads(a.units_from.read_text(encoding="utf-8-sig")))
         build_workbook([], {"simulator": "Manual HMB", "case_title": "Manual HMB template", "extractor_version": "-",
-                            "extraction_timestamp_utc": ""}, "1.0", "template", out, template_n=a.template)
+                            "extraction_timestamp_utc": ""}, "1.0", "template", out, template_n=a.template, units=units)
         print(f"Template written: {out}")
         return
     if not a.input or not a.input.is_file():
