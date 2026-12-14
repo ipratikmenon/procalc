@@ -1400,6 +1400,8 @@ def _stream_title(ws):
 
 
 def list_streams(path: Path) -> list[str]:
+    if is_stream_report(path):
+        return [s for s in _sr_load(path)["streams"] if s]
     wb = load_workbook(path, read_only=True, data_only=True)
     out = []
     for ws in wb.worksheets:
@@ -1413,6 +1415,8 @@ def list_streams(path: Path) -> list[str]:
 
 
 def extract_stream(path: Path, stream_name: str) -> StreamProps | None:
+    if is_stream_report(path):
+        return _extract_from_stream_report(path, stream_name)
     wb = load_workbook(path, read_only=True, data_only=True)
     target = None
     for ws in wb.worksheets:
@@ -1561,6 +1565,455 @@ def _extract_from_sheet(ws) -> StreamProps:
         elif sp.liq_mass is not None and sp.vap_mass is None:
             sp.vap_mass = max(0.0, sp.total_mass - sp.liq_mass)
     return sp
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  HMB "Stream Report" workbook  (hsif_to_hmb.py output; also hand-filled
+#  from the template).  Streams are COLUMNS, properties are ROWS, and every
+#  row states its own unit — the simulation's native unit (K / kPa / kg/s,
+#  KG/HR, K*KG/HR, BAR(GA), KCAL/HR-M-C, KG/K*M3 ...).  Values are converted
+#  here to the engine's internal FPS units (see StreamProps).
+# ════════════════════════════════════════════════════════════════════════
+STREAM_REPORT_SHEET = "Stream Report"
+_SR_CACHE: dict = {}
+
+
+def is_stream_report(path: str | Path) -> bool:
+    """True when the workbook carries a 'Stream Report' sheet (content-based)."""
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True)
+        ok = STREAM_REPORT_SHEET in wb.sheetnames
+        wb.close()
+        return ok
+    except Exception:
+        return False
+
+
+def _sr_unit_parts(unit):
+    """-> (canonical base unit, multiplier from a K*/M* prefix, is_gauge)."""
+    u = str(unit or "").strip().lower()
+    gauge = bool(re.search(r"\(ga?\)|barg|psig|kpag|mpag|kg/cm2g|\bg\)", u))
+    u = re.sub(r"\(.*?\)", " ", u)                 # drop "(GA)", "(0 C, 101.325 kPa)", "(= J/mol)"
+    u = re.sub(r"\s+", "", u).replace("°", "").replace("·", "-").replace(".", "-")
+    mult = 1.0
+    m = re.match(r"^([km])\*(.+)$", u)
+    if m:
+        mult = 1e3 if m.group(1) == "k" else 1e6
+        u = m.group(2)
+    u = u.replace("*", "")
+    return u, mult, gauge
+
+
+_SR_TO_PSIA = {"kpa": 0.1450377, "pa": 1.450377e-4, "mpa": 145.0377, "bar": 14.50377,
+               "mbar": 0.01450377, "psi": 1.0, "psia": 1.0, "psig": 1.0, "atm": 14.69595,
+               "kg/cm2": 14.22334, "kgf/cm2": 14.22334, "mmhg": 0.01933678, "torr": 0.01933678,
+               "barg": 14.50377, "kpag": 0.1450377, "mpag": 145.0377, "kg/cm2g": 14.22334}
+_SR_GAUGE_ADD = {"kpa": 101.325, "pa": 101325.0, "mpa": 0.101325, "bar": 1.01325, "mbar": 1013.25,
+                 "psi": 14.69595, "psia": 14.69595, "psig": 14.69595, "atm": 1.0,
+                 "kg/cm2": 1.0332, "kgf/cm2": 1.0332, "barg": 1.01325, "kpag": 101.325,
+                 "mpag": 0.101325, "kg/cm2g": 1.0332}
+_SR_TO_LBHR = {"kg/s": 7936.641, "kg/h": 2.204623, "kg/hr": 2.204623, "t/h": 2204.623,
+               "t/hr": 2204.623, "tonne/h": 2204.623, "mt/h": 2204.623, "lb/hr": 1.0, "lb/h": 1.0,
+               "lb/s": 3600.0, "g/s": 7.936641, "g/h": 2.204623e-3}
+_SR_TO_LBMOLHR = {"kmol/s": 7936.641, "kg-mol/s": 7936.641, "kmol/h": 2.204623, "kmol/hr": 2.204623,
+                  "kg-mol/hr": 2.204623, "kg-mol/h": 2.204623, "lb-mol/hr": 1.0, "lbmol/hr": 1.0,
+                  "lb-mol/h": 1.0, "lbmol/h": 1.0, "mol/s": 7.936641, "mol/h": 2.204623e-3}
+_SR_TO_FT3HR = {"m3/s": 127132.8, "m3/h": 35.31467, "m3/hr": 35.31467, "l/s": 127.1328,
+                "l/min": 2.118880, "ft3/hr": 1.0, "ft3/h": 1.0, "ft3/s": 3600.0, "ft3/min": 60.0,
+                "gpm": 8.020832, "bbl/d": 0.2339395, "bbl/day": 0.2339395, "bbl/h": 5.614583,
+                "scfh": 1.0, "scfd": 1 / 24.0, "mmscfd": 1e6 / 24.0, "scfm": 60.0}
+_SR_TO_LBFT3 = {"kg/m3": 0.06242796, "kg/km3": 6.242796e-5, "g/cm3": 62.42796, "g/ml": 62.42796,
+                "kg/l": 62.42796, "lb/ft3": 1.0, "lb/gal": 7.480520, "t/m3": 62.42796}
+_SR_TO_CP = {"pa-s": 1000.0, "kg/m-s": 1000.0, "mpa-s": 1.0, "cp": 1.0, "poise": 100.0,
+             "lb/ft-s": 1488.164, "lb/ft-hr": 0.4133789, "n-s/m2": 1000.0}
+_SR_TO_BTULBF = {"j/kg-k": 2.388459e-4, "j/kg-c": 2.388459e-4, "kj/kg-k": 0.2388459,
+                 "kj/kg-c": 0.2388459, "kcal/kg-k": 1.0, "kcal/kg-c": 1.0, "btu/lb-f": 1.0,
+                 "btu/lb-r": 1.0, "kw-hr/kg-c": 859.845, "kw-hr/kg-k": 859.845,
+                 "cal/g-c": 1.0, "cal/g-k": 1.0}
+_SR_TO_BTUHRFTF = {"w/m-k": 0.5777893, "w/m-c": 0.5777893, "kcal/hr-m-c": 0.6719689,
+                   "kcal/hr-m-k": 0.6719689, "btu/hr-ft-f": 1.0, "mw/m-k": 5.777893e-4,
+                   "kw/m-k": 577.7893, "cal/s-cm-c": 241.9088}
+_SR_TO_DYNCM = {"n/m": 1000.0, "mn/m": 1.0, "dyne/cm": 1.0, "dyn/cm": 1.0, "lbf/ft": 14593.9,
+                "kg/s2": 1000.0, "kgf/m": 9806.65}
+_SR_TO_BTULB = {"kj/kg": 0.4299226, "j/kg": 4.299226e-4, "kcal/kg": 1.8, "btu/lb": 1.0,
+                "kw-hr/kg": 1547.721, "cal/g": 1.8, "mj/kg": 429.9226, "wh/kg": 1.547721}
+_SR_TO_BTULBMOL = {"kj/kmol": 0.4299226, "j/mol": 0.4299226, "kj/kg-mol": 0.4299226,
+                   "kcal/kg-mol": 1.8, "btu/lb-mol": 1.0, "j/kmol": 4.299226e-4,
+                   "kw-hr/kg-mol": 1547.721}
+
+
+def _sr_conv(v, unit, kind, mw=None):
+    """Convert numeric ``v`` stated in ``unit`` to the engine unit of ``kind``."""
+    if v is None:
+        return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    u, mult, gauge = _sr_unit_parts(unit)
+    v *= mult
+    if kind == "temp_f":
+        if u in ("k", "degk"):
+            return v * 1.8 - 459.67
+        if u in ("c", "degc"):
+            return v * 1.8 + 32.0
+        if u in ("f", "degf"):
+            return v
+        if u in ("r", "degr"):
+            return v - 459.67
+        return None
+    if kind in ("pres_psia", "pres_abs"):
+        f = _SR_TO_PSIA.get(u)
+        if f is None:
+            return None
+        if kind == "pres_psia" and (gauge or u in ("barg", "kpag", "mpag", "psig", "kg/cm2g")):
+            v += _SR_GAUGE_ADD[u]
+        return v * f
+    if kind == "mass_flow":
+        f = _SR_TO_LBHR.get(u)
+        return None if f is None else v * f
+    if kind == "mole_flow":
+        f = _SR_TO_LBMOLHR.get(u)
+        return None if f is None else v * f
+    if kind in ("vol_flow", "std_vol"):
+        m = re.match(r"^(?:n|s|std_?|norm_?)?(m3/s|m3/h|m3/hr)$", u)
+        if m:
+            f = _SR_TO_FT3HR[m.group(1)]
+            # Nm3 (0 C) -> standard ft3 at 60 F (ideal gas)
+            if kind == "std_vol" and (u[0] == "n" or u.startswith("norm")):
+                f *= 288.706 / 273.15
+            return v * f
+        f = _SR_TO_FT3HR.get(u)
+        return None if f is None else v * f
+    table = {"density": _SR_TO_LBFT3, "visc": _SR_TO_CP, "cp": _SR_TO_BTULBF,
+             "k": _SR_TO_BTUHRFTF, "sigma": _SR_TO_DYNCM, "h": _SR_TO_BTULB}.get(kind)
+    if table is not None:
+        f = table.get(u)
+        if f is not None:
+            return v * f
+        if kind in ("cp", "h") and mw:             # molar basis -> per lb
+            key = u.replace("-k", "").replace("-c", "") if kind == "cp" else u
+            fm = _SR_TO_BTULBMOL.get(key)
+            return None if fm is None else v * fm / mw
+        return None
+    return None
+
+
+def _sr_load(path):
+    """Parse the Stream Report sheet once: {'streams': [...], 'rows': [...]}.
+
+    row = (section, label, unit, [values per stream]); for a 'mixed' unit row the
+    unit is a per-stream list parsed from each cell's number-format suffix."""
+    key = str(path)
+    try:
+        stamp = Path(key).stat().st_mtime
+    except OSError:
+        stamp = 0
+    hit = _SR_CACHE.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    wb = load_workbook(key, read_only=False, data_only=True)
+    ws = wb[STREAM_REPORT_SHEET]
+    hdr_row = None
+    for r in range(1, min(ws.max_row, 40) + 1):
+        if str(ws.cell(r, 1).value or "").strip().lower() == "property" and \
+           str(ws.cell(r, 2).value or "").strip().lower() == "unit":
+            hdr_row = r
+            break
+    if hdr_row is None:
+        wb.close()
+        raise ValueError("'Stream Report' sheet has no 'Property | Unit' header row")
+    ncol = ws.max_column
+    streams = [str(ws.cell(hdr_row, c).value).strip() if ws.cell(hdr_row, c).value is not None else ""
+               for c in range(3, ncol + 1)]
+    while streams and not streams[-1]:
+        streams.pop()
+    rows, section = [], ""
+    for r in range(hdr_row + 1, ws.max_row + 1):
+        label = ws.cell(r, 1).value
+        if label is None:
+            continue
+        label = str(label).strip()
+        unit = ws.cell(r, 2).value
+        if unit is None:
+            section = label.upper()
+            continue
+        vals, units = [], []
+        for i in range(len(streams)):
+            cell = ws.cell(r, 3 + i)
+            v = cell.value
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                vals.append(None if (v is None or str(v).strip().lower() in ("n/c", "")) else v)
+            else:
+                vals.append(float(v))
+            m = re.search(r'"\s*([^"]+?)\s*"', cell.number_format or "")
+            units.append(m.group(1) if m else None)
+        u = str(unit).strip()
+        rows.append((section, label, units if u.lower() == "mixed" else u, vals))
+    wb.close()
+    data = {"streams": streams, "rows": rows}
+    _SR_CACHE[key] = (stamp, data)
+    return data
+
+
+def _sr_find(data, stream):
+    up = str(stream).strip().upper()
+    for i, s in enumerate(data["streams"]):
+        if s.upper() == up:
+            return i
+    return None
+
+
+def _sr_get(data, idx, label, section=None, kind=None, mw=None):
+    """Value of row ``label`` for stream column ``idx`` (converted when ``kind`` given)."""
+    lab = label.lower()
+    for sec, lb, unit, vals in data["rows"]:
+        if lb.lower() != lab:
+            continue
+        if section is not None and section not in sec:
+            continue
+        v = vals[idx]
+        if v is None or isinstance(v, str):
+            return None
+        u = unit[idx] if isinstance(unit, list) else unit
+        if kind is None:
+            return float(v)
+        return _sr_conv(v, u, kind, mw)
+    return None
+
+
+def _sr_comp(data, idx, section):
+    """{component: (value, unit)} for the composition block with header ``section``."""
+    out = {}
+    for sec, lb, unit, vals in data["rows"]:
+        if sec.strip() != section:
+            continue
+        v = vals[idx]
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[lb] = (float(v), unit[idx] if isinstance(unit, list) else unit)
+    return out
+
+
+def _sr_wavg(items):
+    """Weighted mean of [(value, weight)] ignoring missing values."""
+    items = [(v, w) for v, w in items if v is not None and w is not None and w > 0]
+    tw = sum(w for _, w in items)
+    return sum(v * w for v, w in items) / tw if tw > 0 else None
+
+
+def _sr_comp_dicts(data, idx):
+    """(z, y, x, mass_d, mole_d) from the Stream Report column."""
+    def plain(sec):
+        return {k: v[0] for k, v in _sr_comp(data, idx, sec).items()}
+    z = plain("COMPOSITION")
+    y = plain("VAPOUR PHASE - COMPOSITION (MOLE FRACTION)")
+    mass = _sr_comp(data, idx, "TOTAL COMPONENT MASS FLOW")
+    mole = _sr_comp(data, idx, "TOTAL COMPONENT MOLAR FLOW")
+    mass_d = {k: _sr_conv(v, u, "mass_flow") for k, (v, u) in mass.items()}
+    mole_d = {k: _sr_conv(v, u, "mole_flow") for k, (v, u) in mole.items()}
+    # liquid x: molar-flow-weighted blend of light + heavy liquid compositions
+    x: dict = {}
+    wsum = 0.0
+    for ph, nm in (("LIGHT LIQUID", "Light Liquid"), ("HEAVY LIQUID", "Heavy Liquid")):
+        xm = plain(f"{ph} PHASE - COMPOSITION (MOLE FRACTION)")
+        w = _sr_get(data, idx, f"{nm}: Molar flow", kind="mole_flow")
+        if w is None:
+            w = _sr_get(data, idx, f"{nm}: Molar fraction of stream")
+        if not xm or not w or w <= 0:
+            continue
+        for k, v in xm.items():
+            x[k] = x.get(k, 0.0) + v * w
+        wsum += w
+    if wsum > 0:
+        x = {k: v / wsum for k, v in x.items()}
+    return z, y, x, mass_d, mole_d
+
+
+def _extract_from_stream_report(path, stream_name) -> StreamProps | None:
+    data = _sr_load(path)
+    idx = _sr_find(data, stream_name)
+    if idx is None:
+        return None
+    g = lambda lab, kind=None, mw=None: _sr_get(data, idx, lab, None, kind, mw)
+    sp = StreamProps(stream=data["streams"][idx], source_sheet=STREAM_REPORT_SHEET)
+    sp.temp_f = g("Temperature", "temp_f")
+    sp.pres_psia = g("Pressure", "pres_psia")
+    sp.total_mass = g("Mass flow", "mass_flow")
+    mw_t = g("Molecular weight")
+    sp.mol_weight = mw_t
+    vf = g("Vapour fraction")
+    ph_v = g("Vapour phase present (1 = yes, 0 = no)")
+    ph_l1 = g("Light Liquid phase present (1 = yes, 0 = no)")
+    ph_l2 = g("Heavy Liquid phase present (1 = yes, 0 = no)")
+    has_v, has_l1, has_l2 = bool(ph_v), bool(ph_l1), bool(ph_l2)
+    if ph_v is None and ph_l1 is None and ph_l2 is None and vf is not None:   # no presence flags
+        has_v, has_l2 = vf > 1e-9, vf < 1 - 1e-9
+    has_l = has_l1 or has_l2
+    sp.phase = ("MIXED" if (has_v and has_l) else "VAPOR" if has_v else "LIQUID")
+
+    # ── phase mass flows ──────────────────────────────────────────────
+    def pmass(nm):
+        m = g(f"{nm}: Mass flow", "mass_flow")
+        if m is None:
+            f = g(f"{nm}: Mass fraction of stream")
+            if f is not None and sp.total_mass is not None:
+                m = f * sp.total_mass
+        return m
+    vm, l1m, l2m = pmass("Vapour"), pmass("Light Liquid"), pmass("Heavy Liquid")
+    lm_known = [m for m in (l1m, l2m) if m is not None]
+    liq_m = sum(lm_known) if lm_known else None
+    tm = sp.total_mass
+    if tm is not None:
+        if vm is None and liq_m is not None:
+            vm = max(0.0, tm - liq_m)
+        if liq_m is None and vm is not None:
+            liq_m = max(0.0, tm - vm)
+        if vm is None and liq_m is None:
+            vm, liq_m = (tm, 0.0) if not has_l else ((0.0, tm) if not has_v else (None, None))
+    sp.vap_mass, sp.liq_mass = vm, liq_m
+
+    # ── vapour phase ──────────────────────────────────────────────────
+    V = lambda lab, kind=None, mw=None: g(f"Vapour: {lab}", kind, mw)
+    sp.vap_mw = V("Molecular weight")
+    sp.vap_density = V("Density", "density")
+    sp.vap_visc = V("Viscosity", "visc")
+    sp.vap_z = V("Compressibility Z")
+    sp.vap_cp = V("Heat capacity (Cp)", "cp") or V("Molar heat capacity", "cp", sp.vap_mw)
+    sp.vap_cp_cv = V("Cp/Cv")
+    sp.vap_therm_cond = V("Thermal conductivity", "k")
+    sp.vap_sp_enthalpy = V("Mass enthalpy", "h") or V("Molar enthalpy", "h", sp.vap_mw)
+    sp.vap_act_vol = V("Volume flow", "vol_flow")
+    if has_v and not has_l:                  # single-phase vapour: total rows are the vapour rows
+        sp.vap_mw = sp.vap_mw or mw_t
+        sp.vap_density = sp.vap_density or g("Density", "density")
+        sp.vap_visc = sp.vap_visc or g("Viscosity", "visc")
+        sp.vap_z = sp.vap_z or g("Compressibility Z")
+        sp.vap_cp = sp.vap_cp or g("Heat capacity (Cp)", "cp") or g("Molar heat capacity", "cp", sp.vap_mw)
+        sp.vap_cp_cv = sp.vap_cp_cv or g("Cp/Cv")
+        sp.vap_therm_cond = sp.vap_therm_cond or g("Thermal conductivity", "k")
+        sp.vap_sp_enthalpy = sp.vap_sp_enthalpy or g("Mass enthalpy", "h") or g("Molar enthalpy", "h", sp.vap_mw)
+    if sp.vap_act_vol is None:
+        sp.vap_act_vol = g("Actual gas flow", "vol_flow") or \
+            (g("Volume flow", "vol_flow") if has_v and not has_l else None)
+
+    # ── liquid phase: light, heavy, or the blend of both ───────────────
+    def L(nm, lab, kind=None, mw=None):
+        return g(f"{nm}: {lab}", kind, mw)
+    parts = []
+    if has_l1:
+        parts.append(("Light Liquid", l1m, L("Light Liquid", "Molar flow", "mole_flow")))
+    if has_l2:
+        parts.append(("Heavy Liquid", l2m, L("Heavy Liquid", "Molar flow", "mole_flow")))
+
+    def lq(lab, kind=None, harmonic=False):
+        vals = []
+        for nm, m, nmol in parts:
+            mw_p = L(nm, "Molecular weight")
+            v = L(nm, lab, kind)
+            if v is None and lab == "Heat capacity (Cp)":
+                v = L(nm, "Molar heat capacity", kind, mw_p)
+            if v is None and lab == "Mass enthalpy":
+                v = L(nm, "Molar enthalpy", kind, mw_p)
+            vals.append((v, m))
+        if not vals:
+            return None
+        if len(vals) == 1:
+            return vals[0][0]
+        if any(v is None for v, _ in vals):
+            return None
+        if harmonic:                              # 1/rho_mix = sum(w_i / rho_i)
+            tw = sum(m or 0 for _, m in vals)
+            return tw / sum((m or 0) / v for v, m in vals) if tw > 0 else None
+        return _sr_wavg(vals)
+    sp.liq_density = lq("Density", "density", harmonic=True)
+    sp.liq_visc = lq("Viscosity", "visc")
+    sp.liq_cp = lq("Heat capacity (Cp)", "cp")
+    sp.liq_therm_cond = lq("Thermal conductivity", "k")
+    sp.liq_sp_enthalpy = lq("Mass enthalpy", "h")
+    for nm, _, _ in parts:                        # light liquid governs; heavy (water) otherwise
+        st = L(nm, "Surface tension", "sigma")
+        if st is not None:
+            sp.liq_surf_tens = st
+            break
+    mws = [(L(nm, "Molecular weight"), nmol) for nm, _, nmol in parts]
+    sp.liq_mw = (_sr_wavg(mws) if len(mws) > 1 else (mws[0][0] if mws else None))
+    if len(mws) > 1 and sp.liq_mw is None:
+        sp.liq_mw = _sr_wavg([(a, (lq_m or 1.0)) for (a, _), (_, lq_m, _) in zip(mws, parts)])
+    # liquid-only stream with sparse phase rows: fall back to the total rows
+    if has_l and not has_v:
+        sp.liq_mw = sp.liq_mw or mw_t
+        sp.liq_density = sp.liq_density or g("Density", "density")
+        sp.liq_visc = sp.liq_visc or g("Viscosity", "visc")
+        sp.liq_cp = sp.liq_cp or g("Heat capacity (Cp)", "cp") or g("Molar heat capacity", "cp", mw_t)
+        sp.liq_therm_cond = sp.liq_therm_cond or g("Thermal conductivity", "k")
+        sp.liq_sp_enthalpy = sp.liq_sp_enthalpy or g("Mass enthalpy", "h") or g("Molar enthalpy", "h", mw_t)
+        sp.liq_surf_tens = sp.liq_surf_tens or g("Surface tension", "sigma")
+
+    # ── totals, volumes, criticals ────────────────────────────────────
+    sp.total_density = g("Density", "density")
+    sp.total_z = g("Compressibility Z")
+    sp.total_std_vap = g("Standard gas flow", "std_vol")
+    sp.total_std_liq = g("Standard liquid volume flow", "vol_flow")
+    lv = [L(nm, "Volume flow", "vol_flow") for nm, _, _ in parts]
+    sp.liq_act_rate = (sum(lv) if lv and all(v is not None for v in lv) else None) \
+        or g("Actual liquid flow", "vol_flow") \
+        or (g("Volume flow", "vol_flow") if has_l and not has_v else None)
+    sp.acentric = g("Acentric factor")
+    sp.tc_f = g("Pseudo-critical temperature", "temp_f")
+    sp.pc_psia = g("Pseudo-critical pressure", "pres_abs")      # absolute — never gauge-shifted
+    return sp
+
+
+def _from_stream_report(hmb_path, stream, sp) -> FlashFeed | None:
+    """FlashFeed from a 'Stream Report' column: z / y / x / component flows plus the
+    'Component Data' sheet constants (see _read_comp_constants_hmb)."""
+    data = _sr_load(hmb_path)
+    idx = _sr_find(data, stream)
+    if idx is None:
+        return None
+    z, y, x, mass_d, mole_d = _sr_comp_dicts(data, idx)
+    if not z:
+        return None
+    return _build_feed(z, x, mass_d, mole_d, sp, y_d=y,
+                       const_map=_read_comp_constants(hmb_path))
+
+
+def _sr_component_constants(wb) -> dict:
+    """{NAME_UPPER: constants} from the 'Component Data' sheet (SI -> engine FPS)."""
+    ws = wb["Component Data"]
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return {}
+    hdr = [str(c or "").strip().lower() for c in rows[0]]
+
+    def col(*keys):
+        for i, h in enumerate(hdr):
+            if all(k in h for k in keys):
+                return i
+        return None
+
+    def unit_in(i, default):
+        m = re.search(r"\(([^)]*)\)", hdr[i]) if i is not None else None
+        return m.group(1) if m else default
+    c_mw, c_nbp, c_tc, c_pc, c_w = col("mw"), col("nbp"), col("tc"), col("pc"), col("acentric")
+    out = {}
+    for row in rows[1:]:
+        if not row or row[0] is None:
+            continue
+
+        def f(i):
+            try:
+                return float(row[i]) if i is not None and row[i] is not None else None
+            except (TypeError, ValueError):
+                return None
+        nm = str(row[0]).strip()
+        out[nm.upper()] = {
+            "name": nm, "sld": None, "vc": None, "mw": f(c_mw), "omega": f(c_w),
+            "nbp_f": _sr_conv(f(c_nbp), unit_in(c_nbp, "C"), "temp_f"),
+            "tc_f": _sr_conv(f(c_tc), unit_in(c_tc, "C"), "temp_f"),
+            "pc_psia": _sr_conv(f(c_pc), unit_in(c_pc, "kPa"), "pres_abs"),
+        }
+    return out
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -12007,6 +12460,9 @@ def _read_comp_constants_hmb(hmb_path) -> dict:
                     "pc_psia": _f(row[9]),    # J
                     "omega":   _f(row[12]),   # M
                 }
+        if "Component Data" in wb.sheetnames and STREAM_REPORT_SHEET in wb.sheetnames:
+            for k, v in _sr_component_constants(wb).items():
+                out.setdefault(k, v)          # Stream Report workbook: Component Data sheet
         wb.close()
     except Exception:
         pass
@@ -12230,6 +12686,8 @@ def _from_td_dump(hmb_path, stream, sp) -> FlashFeed | None:
 def read_feed(hmb_path, stream, case, sp, is_casesheet: bool) -> FlashFeed | None:
     """Build a FlashFeed for `stream` from whichever HMB layout is supplied."""
     try:
+        if is_stream_report(hmb_path):
+            return _from_stream_report(hmb_path, stream, sp)
         if is_casesheet:
             return _from_casesheet(hmb_path, stream, case, sp)
         return _from_td_dump(hmb_path, stream, sp)

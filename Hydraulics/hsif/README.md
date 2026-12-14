@@ -21,3 +21,20 @@ py hsif_to_hmb.py --template 10 --units-from Steam_CaseCA_REV0.hsif.json -o t.xl
   bundled databank, NBP / Tc / Pc / ω).
 * The PRO/II `.out` text route only gives what the report prints (no density, viscosity, Cp/Cv ... in this case). For a complete HMB use the `.prz` route
   or add the missing properties to the PRO/II stream report; the **Coverage** sheet shows exactly which rows are empty.
+
+## Reading the workbook in `hydraulics.py`
+
+`hydraulics.py` reads this workbook directly (content-based detection: a sheet named **Stream Report**). Point the
+HMB path of the hydraulics input at the file — no other change. The reader converts each row from the unit written in
+column B (or the per-cell unit suffix on `mixed` rows) into its internal units, so any simulator unit set works:
+K/°C/°F, kPa/bar/BAR(GA)/psig/kg/cm², kg/s / KG/HR / K\*KG/HR / lb/hr, m³/s / K\*M3/HR / Nm³/s, KG/K\*M3, Pa.s / cP,
+J/kg.K / KW-HR/KG-C / kJ/kmol.K, W/m.K / KCAL/HR-M-C, N/m / dyne/cm, and enthalpies in kJ/kg, KW-HR/KG, kJ/kmol.
+
+* Total / vapour / light-liquid / heavy-liquid properties feed the vapour, liquid and two-phase calculations; where both
+  liquids exist, density is the mass-weighted harmonic blend, viscosity/Cp/k mass-weighted, MW mole-weighted, and
+  surface tension is the light-liquid value (heavy/water otherwise).
+* **Standard gas flow** and **Actual gas/liquid flow** rows are read (Nm³ at 0 °C is restated as standard ft³ at 60 °F).
+* Flash/feed composition: total mole fractions (z), vapour mole fractions (y), molar-flow-weighted light+heavy liquid
+  mole fractions (x), and component mass/molar flows come from the composition blocks; Tc/Pc/ω/MW/NBP come from the
+  **Component Data** sheet (PR databank fills any gap).
+* Existing layouts (PRO/II `Case N` sheets, per-stream td_parser sheets) are unchanged.

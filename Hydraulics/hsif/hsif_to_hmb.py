@@ -405,8 +405,11 @@ def build_workbook(rows_streams, case, hsif_version, source_name, destination, t
         have = 0
         cells = []
         used = []
+        syn = {"dimensionless", "-", "mol/mol", "kg/kg"}          # all mean 'no unit'
         for j in range(n):
             v, dv, un = (getter(streams[j][1]) if (j < len(streams) and not template_n) else (None, None, None))
+            if un in syn:
+                un = next((u for u in syn if u in used), un)
             cells.append((v, dv, un))
             if v is not None and un and un not in used:
                 used.append(un)
