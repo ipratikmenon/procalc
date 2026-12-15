@@ -1,0 +1,17 @@
+name: Build hmb_tool.exe
+on:
+  workflow_dispatch:
+  push:
+    paths: ["Hydraulics/hsif/hmb_tool.py", "Hydraulics/hsif/hsif_to_hmb.py", ".github/workflows/build-hmb-tool.yml"]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pyinstaller openpyxl
+      - working-directory: Hydraulics/hsif
+        run: pyinstaller --onefile --name hmb_tool --console --add-data "..\hmbbuilder.py;." --paths .. hmb_tool.py
+      - uses: actions/upload-artifact@v4
+        with: { name: hmb_tool-exe, path: Hydraulics/hsif/dist/hmb_tool.exe }
